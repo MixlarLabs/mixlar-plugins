@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Sign approved submissions and publish them into the registry.
 
-Runs in CI (see .github/workflows/sign.yml). For every package in ``incoming/``
-it:
+Runs in CI (see .github/workflows/publish-queue.yml — a 15-minute cron that
+pulls approved submissions from the mixlar.net queue into incoming/, then
+gates the signing key behind a human-reviewer approval). For every package in
+``incoming/`` it:
 
   1. unpacks the (unsigned) ``.mixplugin``,
   2. signs it with the ``mixlar-registry-1`` key (seed from the
@@ -22,6 +24,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -121,6 +124,43 @@ def _publish_one(mixplugin_path: str, seed: str) -> str | None:
             "sha256": sha,
             "has_widget": bool(man.get("widgets")),
         }
+
+        # Optional richer manifest metadata — all additive, all best-effort.
+        # Anything malformed is silently dropped rather than failing the publish;
+        # the security/manifest gates above are the hard failure points.
+        os_list = man.get("os")
+        if isinstance(os_list, list):
+            known_os = ("windows", "macos", "linux")
+            seen_os = set()
+            clean_os = []
+            for v in os_list:
+                if not isinstance(v, str):
+                    continue
+                v = v.strip().lower()
+                if v in known_os and v not in seen_os:
+                    seen_os.add(v)
+                    clean_os.append(v)
+            if clean_os:
+                entry["os"] = clean_os
+
+        long_desc = man.get("long_description")
+        if isinstance(long_desc, str) and long_desc:
+            entry["long_description"] = long_desc
+
+        video_url = man.get("video_url")
+        if isinstance(video_url, str) and video_url.startswith("https://"):
+            entry["video_url"] = video_url
+
+        raw_links = man.get("links")
+        if isinstance(raw_links, dict):
+            clean_links = {}
+            for label, url in raw_links.items():
+                if (isinstance(label, str) and label
+                        and isinstance(url, str) and url.startswith("https://")):
+                    clean_links[label] = url
+            if clean_links:
+                entry["links"] = clean_links
+
         # Custom plugin icon: if the plugin ships icon.png / hero.png / .jpg,
         # normalize it to the one standard SQUARE size (512×512) and publish it
         # next to the plugin; the catalog carries its URL. Square so the app can
@@ -140,9 +180,53 @@ def _publish_one(mixplugin_path: str, seed: str) -> str | None:
                 entry["image"] = _download_url(pid, "icon.png")
                 print(f"    · card image normalized to {_imaging.ICON_SIZE}", flush=True)
 
-        # Optional store-only fields the app tolerates as extras.
+        # Screenshots: manifest-declared `media` list, PNGs bundled in the
+        # package under media/. Copy each into plugins/<id>/media/ and rewrite
+        # to a raw.githubusercontent URL. Anything unsafe or malformed is
+        # skipped rather than failing the publish.
+        raw_media = man.get("media")
+        if isinstance(raw_media, list):
+            folder_abs = os.path.abspath(folder)
+            media_out = []
+            for item in raw_media:
+                if len(media_out) >= 8:
+                    break
+                if not isinstance(item, dict):
+                    continue
+                src = item.get("src")
+                if not isinstance(src, str) or not src:
+                    continue
+                norm = src.replace("\\", "/")
+                if (norm.startswith("/") or os.path.isabs(src)
+                        or re.match(r"^[A-Za-z]:", norm)
+                        or ".." in norm.split("/")):
+                    continue
+                if not norm.lower().endswith(".png"):
+                    continue
+                abs_src = os.path.abspath(os.path.join(folder, norm))
+                if abs_src != folder_abs and not abs_src.startswith(folder_abs + os.sep):
+                    continue
+                if not os.path.isfile(abs_src):
+                    continue
+                basename = os.path.basename(abs_src)
+                media_dir = os.path.join(dest_dir, "media")
+                os.makedirs(media_dir, exist_ok=True)
+                shutil.copyfile(abs_src, os.path.join(media_dir, basename))
+                alt = item.get("alt", "")
+                if not isinstance(alt, str):
+                    alt = ""
+                media_out.append({
+                    "url": _download_url(pid, f"media/{basename}"),
+                    "alt": alt,
+                })
+            if media_out:
+                entry["media"] = media_out
+
+        # Optional store-only fields the app tolerates as extras. The manifest
+        # (above) takes precedence — only fill from meta when the manifest
+        # didn't already supply the field.
         for k in ("long_description", "social_url", "github_url"):
-            if meta.get(k):
+            if meta.get(k) and k not in entry:
                 entry[k] = meta[k]
 
         with open(os.path.join(dest_dir, "entry.json"), "w", encoding="utf-8") as fh:
